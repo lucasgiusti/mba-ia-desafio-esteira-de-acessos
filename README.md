@@ -1,309 +1,165 @@
 # Acesso na medida: a esteira de acessos da Nimbus
 
-Na Nimbus, toda admissão vira uma maratona manual. Alguém do RH avisa que a pessoa entra na semana que vem, e o time de plataforma sai criando conta de e-mail, adicionando em time do GitHub, jogando em canais do chat e atribuindo papéis na nuvem. No desligamento, a mesma maratona ao contrário, com um detalhe pior: o que passa despercebido vira um ex-funcionário com acesso ativo.
-
-A empresa quer automatizar isso com um agente que entenda o pedido do RH escrito em português. A área de segurança aprovou com duas condições. A primeira é que o modelo pode ler o pedido, mas quem decide o que cada pessoa recebe é a política de acessos. A segunda é que os sistemas da Nimbus caem, demoram e às vezes gravam e respondem erro, e nada disso pode virar acesso duplicado ou acesso esquecido.
-
-Em uma frase: construa com Google ADK a esteira de acessos da Nimbus, em que um pedido em texto livre vira exatamente os acessos previstos na política, criados uma única vez, com aprovação humana para o que é sensível.
-
-## Objetivo
-
-Entregar, num fork público do repositório base:
-
-- uma API em Python que recebe pedidos de admissão e de desligamento em texto livre e segue o contrato deste enunciado;
-- um agente que interpreta o pedido, com o diretório da empresa consultado pelo servidor MCP;
-- um workflow que aplica a política em código, provisiona nos quatro sistemas em paralelo e espera aprovação do gestor para o que é sensível;
-- uma trilha de auditoria por pedido;
-- um README com a arquitetura, o lugar de cada garantia no código e como rodar.
-
-## O ponto de partida
-
-O repositório base não traz nenhum agente, workflow ou API, e esse vácuo é proposital: isso é a sua entrega. Ele traz o mundo ao redor, que o avaliador usa na correção.
-
-Repositório base: https://github.com/devfullcycle/mba-ia-desafio-esteira-de-acessos
-
-Os dados:
-
-- `dados/politica.json`: o que cada pessoa recebe. A soma de `todos`, do bloco do time em `por_time` e do bloco do nível em `por_nivel`. O bloco `sensiveis` marca quais acessos exigem aprovação.
-- `dados/diretorio.json`: times com seus gestores, cargos, níveis e os colaboradores já ativos.
-
-Os serviços, que sobem com dois comandos e ficam no ar durante a correção:
+O RH escreve o pedido de admissão ou de desligamento em português. A esteira transforma esse texto exatamente nos acessos que a política prevê, cria cada um uma única vez e pede a aprovação do gestor para o que é sensível. É feita com Google ADK 2.16.0 e exposta por uma API FastAPI em `http://localhost:8000`. O modelo só lê o pedido: quem decide os acessos é a política, e quem garante que cada um aconteça uma vez só é o código.
 
 ```
+app/
+  main.py       API (contrato do enunciado), App, Runner e sessões persistentes
+  workflow.py   grafo do workflow: nós de código, ramos paralelos, junções, pausas e repetição
+  agente.py     agente que extrai o pedido estruturado (output schema)
+  diretorio.py  cliente MCP do diretório da Nimbus
+  politica.py   aplicação de dados/politica.json
+  sistemas.py   clientes idempotentes dos quatro sistemas
+  trilha.py     trilha de auditoria (SQLite) e o plugin que a alimenta
+dados/, nimbus/, testes/   repositório base, sem alteração
+var/            criado em tempo de execução: sessoes.db, trilha.db e o log do diretório (fora do Git)
+```
+
+## Arquitetura
+
+### O grafo
+
+O workflow `esteira` está em `app/workflow.py`. Cada pedido é uma sessão do ADK, e o id da sessão é o `pedido_id`.
+
+```
+START -> receber_pedido -> extrator_de_pedido -> conferir_pedido
+conferir_pedido --perguntar-->    perguntar_ao_rh -> registrar_resposta -> extrator_de_pedido   (laço)
+conferir_pedido --admissao-->     calcular_acessos
+                                    -> provisionar_email    \
+                                    -> provisionar_github    \
+                                    -> provisionar_chat       > juncao_admissao -> concluir_admissao
+                                    -> provisionar_nuvem     /
+                                    -> aprovacao_do_gestor -> provisionar_sensiveis
+conferir_pedido --desligamento--> levantar_acessos
+                                    -> revogar_email, revogar_github, revogar_chat, revogar_nuvem
+                                    -> juncao_desligamento -> concluir_desligamento
+```
+
+| Nó | Tipo | O que faz | Por quê |
+| --- | --- | --- | --- |
+| `receber_pedido` | código | Consulta `listar_times` e `listar_cargos` no MCP, monta o catálogo do diretório no state e começa o texto que o agente vai ler. | O agente precisa dos ids válidos para traduzir "engenheira de software plena" em `engenheiro-de-software` e `pleno`, e o catálogo vem do diretório, não de um arquivo. |
+| `extrator_de_pedido` | agente (`app/agente.py`) | Lê o texto (e as perguntas e respostas do RH, quando houver) e devolve um `PedidoExtraido`: tipo, pessoa, time, cargo e nível. | É a única parte que precisa entender linguagem natural. O `output_schema` limita a saída a esses cinco campos: o agente não tem campo nem ferramenta para falar de acessos. Tem temperatura 0 e nenhuma ferramenta, porque modelos menores às vezes devolvem resposta vazia depois de chamar uma ferramenta. |
+| `conferir_pedido` | código | Confere cada dado no diretório pelo MCP: `consultar_time`, `listar_cargos`, e `consultar_colaborador` no desligamento. Gera o e-mail corporativo e guarda o gestor do time. Roteia para `perguntar`, `admissao` ou `desligamento`. | O que vale é o diretório, não o modelo. Um time inexistente ("Jurídico") ou um dado ausente nunca segue adiante. |
+| `perguntar_ao_rh` | código, `RequestInput` | Pausa o pedido com a pergunta ao RH (pendência `dado_faltante`). | Nada é criado antes da resposta: este nó vem antes de qualquer nó que escreve. |
+| `registrar_resposta` | código | Junta a pergunta e a resposta ao texto e volta ao extrator. | O agente relê tudo, e a resposta mais recente prevalece. Uma resposta inválida gera nova pergunta. |
+| `calcular_acessos` | código | Aplica `dados/politica.json` ao time e ao nível e separa comuns e sensíveis. | Garantia 1. |
+| `provisionar_*` (4) | código, com repetição | Cada um cria os acessos comuns em um sistema. | Ramos paralelos: os quatro sistemas são atendidos ao mesmo tempo (Garantia 4). |
+| `aprovacao_do_gestor` | código, `RequestInput` | Se o perfil tem acesso sensível, pausa este ramo com a pendência `aprovacao`, que traz o gestor e os acessos sensíveis. Sem sensíveis, segue direto. | Só este ramo pausa. Os quatro irmãos terminam antes de a API responder, então os acessos comuns já existem enquanto a decisão não chega (Garantia 2). |
+| `provisionar_sensiveis` | código, com repetição | Cria os sensíveis só com `{"aprovado": true}`. Com `false`, termina sem criar nada e sem erro. | Garantia 2. |
+| `juncao_admissao`, `juncao_desligamento` | `JoinNode` | Esperam todos os ramos. | O pedido só conclui quando todos os sistemas terminaram. |
+| `levantar_acessos` | código | Consulta o que a pessoa tem hoje nos quatro sistemas, entre os times e canais que aparecem na política, mais todas as atribuições de nuvem dela. | Esse levantamento é a lista de revogados do pedido. Como só faz consultas, uma repetição de nó lá na frente não o perde. |
+| `revogar_*` (4) | código, com repetição | Cada um remove o que o levantamento achou em um sistema. | Ramos paralelos, idempotentes e restritos ao e-mail da pessoa (Garantia 5). |
+| `concluir_*` | código | Marca `situacao = concluido` no state. | A API diz `concluido` só a partir daqui. |
+
+### O agente e o diretório
+
+Há um único agente, `extrator_de_pedido`. Ele recebe o catálogo do diretório no prompt (`{catalogo}`, preenchido do state) e devolve ids do catálogo quando o texto se refere claramente a um item. Quando o texto cita algo fora do catálogo, ele copia o que foi escrito, e quando o dado falta, devolve `null`. A conferência é sempre feita em código, em `conferir_pedido`, com o servidor MCP (`app/diretorio.py`). O arquivo `dados/diretorio.json` nunca é lido pela solução. Cada consulta aparece em `var/diretorio-consultas.log`.
+
+O modelo padrão é `gemini-3.1-flash-lite`, trocável por `GEMINI_MODEL`. Medido nos nove textos do fluxo do avaliador (incluindo as respostas "Jurídico" e "Dados"), acertou todos com cerca de 2 s por chamada. Um pedido completo faz uma chamada ao modelo, mais uma por resposta do RH.
+
+### API, Runner e persistência
+
+`app/main.py` cria o `App` com o workflow e o `TrilhaPlugin`, e um `Runner` com `SqliteSessionService` (`var/sessoes.db`). Cada rota roda o workflow até ele concluir ou pausar e devolve o objeto do contrato:
+
+- `situacao`: `aguardando_resposta` se há um `RequestInput` sem resposta nos eventos da sessão, `concluido` se o state tem `situacao = concluido`, e `falhou` nos demais casos.
+- `pendencia`: o `RequestInput` aberto. O `id` é o `interrupt_id`, e `tipo` e `mensagem` vêm do payload. Na aprovação, a pendência traz também `gestor` (id, nome e e-mail) e `acessos_sensiveis`.
+- `pedido`: tipo, pessoa, time, cargo e nível conferidos.
+- `acessos`: `criados` e `revogados`, cada item com `sistema` e `recurso`.
+
+A resposta a uma pendência vira um `FunctionResponse` de `adk_request_input` com o id da pendência, que é como um cliente retoma uma pausa fora do `adk web`. O `Runner` acha a invocação pausada por esse id e o workflow segue de onde parou.
+
+### Limitações do framework e como foram contornadas
+
+- **A saída do agente não chega ao plugin como saída de nó.** A trilha registra o pedido estruturado a partir da saída de `conferir_pedido` (nó de código), que inclui o que o agente extraiu (`extraido`) e o pedido conferido (`pedido`).
+- **O ADK descarta campos nulos da saída do agente** antes de validar o `output_schema`. Por isso todo campo de `PedidoExtraido` tem `default=None`.
+- **A contagem de tentativas do `RetryConfig` não é persistida numa retomada** (o ADK avisa isso no log). Como os nós que escrevem são idempotentes, recomeçar a contagem não cria nada duplicado.
+- **Uma repetição recomeça o nó inteiro.** Por isso a lista de revogados vem de `levantar_acessos`, que só consulta, e não do nó que remove. Assim os itens removidos numa tentativa que falhou depois continuam na lista.
+
+## Garantias
+
+### Garantia 1: quem decide acesso é a política
+
+- `app/politica.py`, `acessos_da_admissao`: lê `dados/politica.json` e soma `todos`, `por_time[time]` e `por_nivel[nivel]`, sem repetir. Separa o que está em `sensiveis`.
+- `app/workflow.py`, `calcular_acessos`: chama `acessos_da_admissao` com o time e o nível conferidos no diretório e entrega o plano aos ramos.
+- `app/workflow.py`, `provisionar_*` e `provisionar_sensiveis`: criam exatamente o que está no plano, nada além.
+- `app/agente.py`, `PedidoExtraido`: o modelo só devolve tipo, pessoa, time, cargo e nível. Não há campo nem ferramenta de acesso.
+
+Não depende do modelo porque ele não participa da lista. O máximo que ele pode fazer é errar o time ou o nível, e esses valores são conferidos no diretório antes de chegar à política. A solução não importa nada de `nimbus/`.
+
+### Garantia 2: nada sensível sem o gestor
+
+- `app/workflow.py`, `aprovacao_do_gestor`: com sensíveis no plano, emite `RequestInput` com `payload={"tipo": "aprovacao", "gestor": ..., "acessos_sensiveis": ...}`. O gestor vem de `consultar_time` no MCP, em `conferir_pedido`.
+- `app/workflow.py`, grafo `esteira`: `aprovacao_do_gestor` é irmão dos quatro `provisionar_*` no fan-out de `calcular_acessos`. Só o ramo dele pausa. Os outros terminam, e a API responde com os comuns já criados.
+- `app/workflow.py`, `provisionar_sensiveis`: cria os sensíveis só se `aprovado is True`. Recusa conclui o pedido normalmente.
+- `app/main.py`, `responder`: responde 409 quando o `pendencia_id` não é a pendência aberta do pedido, inclusive quando já foi respondida, e não toca no workflow. Valida que a resposta de aprovação é `{"aprovado": true|false}`.
+- `app/main.py`, `SqliteSessionService` e `_pendencia`: os eventos ficam em `var/sessoes.db`, e a pendência é recalculada a partir deles. Depois de reiniciar a API, `GET /pedidos/{id}` mostra a mesma pendência e a aprovação retoma o workflow, que encontra as saídas dos ramos já concluídos para a junção.
+
+Não depende do modelo porque a pausa é um nó de código no grafo. O único caminho até `provisionar_sensiveis` é a resposta à pendência pela API, com um booleano. Nenhum texto vira aprovação.
+
+### Garantia 3: cada acesso acontece uma vez só
+
+- `app/sistemas.py`, classe `Sistemas`: toda escrita consulta antes o estado atual (as consultas não sofrem as falhas simuladas) e só escreve se ainda for preciso. Depois de um `grava_e_falha`, a repetição encontra o efeito aplicado e não escreve de novo.
+  - E-mail, `garantir_conta_email`: consulta `GET /email/contas`. O 409 também é aceito como "já existia".
+  - GitHub, `garantir_times_github`: consulta os membros do time. O `PUT` já é idempotente.
+  - Chat, `garantir_canais`: consulta os membros do canal e envia `Idempotency-Key` = `pedido:canal:email`. Uma repetição devolve o registro anterior em vez de criar outro.
+  - Nuvem, `garantir_papeis_nuvem`: sem chave de idempotência, consulta `GET /nuvem/papeis?email=` antes de cada atribuição. É assim que o 504 do `grava_e_falha` não vira atribuição duplicada.
+- `app/sistemas.py`, `_chamar`: 5xx, tempo esgotado e conexão recusada viram `FalhaTransitoria`. Outra resposta inesperada vira `FalhaPermanente`, que não é repetida.
+- `app/workflow.py`, `REPETIR_SISTEMAS`: `RetryConfig(max_attempts=10, initial_delay=0.5, max_delay=4.0, backoff_factor=2.0, exceptions=[FalhaTransitoria])` em todos os nós que escrevem. O ADK reexecuta o nó com espera crescente, e como o nó é idempotente, reexecutá-lo é seguro.
+- `app/workflow.py`, `provisionar_sensiveis`: chama os sistemas em sequência, não com `asyncio.gather`. Uma tentativa que falha não deixa outra tarefa escrevendo em paralelo com a repetição.
+
+Não depende do modelo porque são decisões do código diante da resposta HTTP. No cenário do passo 8 (chat indisponível 3 vezes, nuvem grava e falha 1 vez), o registro mostra os 503 e o 504 seguidos de nenhum efeito `duplicado`.
+
+### Garantia 4: os quatro sistemas em paralelo
+
+- `app/workflow.py`, grafo `esteira`: `(calcular_acessos, (provisionar_email, provisionar_github, provisionar_chat, provisionar_nuvem, aprovacao_do_gestor))` é um fan-out. O ADK dispara os nós da tupla ao mesmo tempo, e eles são `async` com `httpx.AsyncClient`.
+- `app/workflow.py`, `juncao_admissao` (`JoinNode`): `concluir_admissao` só roda quando todos os ramos entregaram saída.
+- O mesmo vale no desligamento: `(levantar_acessos, (revogar_email, revogar_github, revogar_chat, revogar_nuvem))` e `juncao_desligamento`.
+
+Não depende do modelo porque é a forma do grafo. No `GET /admin/registro`, a primeira escrita de cada sistema começa no mesmo instante e as quatro se sobrepõem nos cerca de 800 ms de cada uma.
+
+### Garantia 5: desligamento não deixa sobra
+
+- `app/politica.py`, `alvos_do_desligamento`: todos os times do GitHub e canais que aparecem em qualquer bloco da política, sensíveis inclusive.
+- `app/workflow.py`, `levantar_acessos` e `app/sistemas.py`, `levantar_acessos`: consultam conta de e-mail, cada time, cada canal e todas as atribuições de nuvem do e-mail da pessoa.
+- `app/workflow.py`, `revogar_*` e `app/sistemas.py`, `revogar_conta_email`, `revogar_times_github`, `revogar_canais`, `revogar_atribuicoes`: removem só o que ainda existe para aquele e-mail. Uma repetição depois de uma remoção que respondeu erro não remove nada duas vezes.
+- `app/workflow.py`, `conferir_pedido`: no desligamento, a pessoa precisa existir e estar ativa no diretório (`consultar_colaborador`), e o e-mail usado é o do diretório. Os caminhos de remoção levam esse e-mail, e a nuvem remove por id de atribuição daquele e-mail. Ninguém mais é tocado.
+- `REPETIR_SISTEMAS`: com o e-mail fora do ar, o nó `revogar_email` insiste até concluir.
+
+Não depende do modelo porque o modelo só informa o nome. A identidade vem do diretório, e o que remover vem da política e do estado atual dos sistemas.
+
+### Trilha de auditoria
+
+- `app/trilha.py`, `TrilhaPlugin`: um plugin do ADK. `on_user_message_callback` registra o texto recebido (`pedido_recebido`), as respostas do RH (`resposta_do_rh`) e a decisão do gestor (`decisao_do_gestor`). `on_event_callback` registra as perguntas e a aprovação pedida (`pergunta_ao_rh`, `aprovacao_solicitada`), o pedido estruturado (`pedido_estruturado`, saída de `conferir_pedido`), os acessos calculados, criados e revogados, as falhas de nó que levaram a uma repetição (`falha_no_no`) e a conclusão.
+- `app/sistemas.py`, `_chamar`: cada chamada aos sistemas, inclusive as consultas, entra como `chamada_ao_sistema` com método, caminho, status e resultado (`criado`, `ja_existia`, `removido`, `indisponivel`, `erro_do_sistema` etc.).
+- `app/trilha.py`, `registrar` e `listar`: gravado em `var/trilha.db`, por isso sobrevive ao reinício. `GET /pedidos/{id}/trilha` devolve a lista em ordem, cada item com `horario`, `etapa` e `detalhe`.
+
+## Como rodar
+
+Pré-requisitos: Python 3.12 ou superior, [uv](https://docs.astral.sh/uv/) e uma chave do Google AI Studio.
+
+```bash
+cp .env.example .env   # preencha as variáveis
 uv sync
+```
+
+Variáveis do `.env`:
+
+| Variável | Uso |
+| --- | --- |
+| `GOOGLE_API_KEY` | Chave do Google AI Studio. Obrigatória. |
+| `GEMINI_MODEL` | Modelo Gemini do agente extrator. Opcional; vazio usa `gemini-3.1-flash-lite`. |
+
+Subir os serviços da Nimbus, cada um num terminal, a partir da raiz do projeto:
+
+```bash
 uv run nimbus-sistemas     # sistemas simulados em http://localhost:8100
-uv run nimbus-diretorio    # diretório da empresa em http://localhost:8765/mcp
+uv run nimbus-diretorio    # diretório (MCP) em http://localhost:8765/mcp
 ```
 
-O diretório responde apenas por MCP, somente leitura, com as ferramentas `listar_times`, `consultar_time`, `listar_cargos` e `consultar_colaborador`. Cada consulta é registrada em `var/diretorio-consultas.log`.
+Subir a API em `http://localhost:8000`, num terceiro terminal, também da raiz:
 
-Os quatro sistemas simulados, cada um com um jeito próprio de lidar com a chamada repetida:
-
-- E-mail: `POST /email/contas` responde `201` na primeira vez e `409` se a conta já existe. `DELETE /email/contas/{email}` responde `204` ou `404`. `GET /email/contas` lista.
-- GitHub: `PUT /github/times/{time}/membros/{email}` responde sempre `200`, com `ja_era_membro` indicando se já estava lá. `DELETE` do mesmo caminho responde sempre `204`. `GET /github/times/{time}/membros` lista.
-- Chat: `POST /chat/canais/{canal}/membros` cria um registro novo a cada chamada, e aceita o cabeçalho `Idempotency-Key`, que faz a chamada repetida devolver `200` com o registro anterior. `DELETE /chat/canais/{canal}/membros/{email}` remove todos os registros daquele e-mail no canal. `GET` lista, inclusive os repetidos.
-- Nuvem: `POST /nuvem/papeis` cria uma atribuição nova a cada chamada, com id próprio, e não tem chave de idempotência. `GET /nuvem/papeis?email=...` lista e `DELETE /nuvem/papeis/{id}` remove uma atribuição.
-
-As rotas administrativas, usadas para preparar cenários e conferir resultados:
-
-- `POST /admin/reset` devolve os sistemas ao estado inicial e limpa o registro.
-- `POST /admin/falhas` liga falhas por sistema, por um número de chamadas. Os modos são `indisponivel` (responde `503` sem efeito nenhum), `grava_e_falha` (aplica o efeito e responde `504`), `lento` e `nenhum`. Eles valem para as chamadas de escrita, inclusive as de remoção, e não afetam as consultas.
-- `GET /admin/registro` traz todas as chamadas, com horário de início e fim, status e efeito (`criado`, `ja_existia`, `duplicado`, `removido`, `nao_encontrado` ou `nenhum`).
-- `GET /admin/estado?email=...` traz o consolidado de uma pessoa, com a contagem de registros por canal e de atribuições por papel.
-
-O verificador compara o estado de uma pessoa com o que a política manda e sai com código 0 quando está tudo certo:
-
-```
-uv run nimbus-verificar --pessoa carla.mendes@nimbus.dev --time risco --cargo engenheiro-de-software --nivel pleno
-uv run nimbus-verificar --pessoa marcos.vieira@nimbus.dev --desligado
+```bash
+uv run uvicorn app.main:app --port 8000
 ```
 
-Cada escrita nos sistemas leva cerca de 800 ms de propósito, para dar para enxergar no registro se o provisionamento foi em paralelo ou em fila.
-
-## Tecnologias obrigatórias e restrições
-
-- Python 3.12 ou superior, com o projeto gerenciado por uv. O `pyproject.toml` já existe: adicione suas dependências nele.
-- Google ADK na série 2, na versão 2.2.0 (a do curso) ou mais nova, com a versão exata fixada.
-- Modelos Gemini, com chave do Google AI Studio. O modelo de cada agente é escolha sua: consulte os limites ativos do seu projeto no próprio Google AI Studio. Como ordem de grandeza, o fluxo do avaliador faz algumas dezenas de chamadas ao modelo.
-- As pastas `dados/`, `nimbus/` e `testes/` não podem ser alteradas, e o código da sua solução não importa nada de `nimbus/`: aquele pacote é o mundo externo, não biblioteca. Os serviços simulados sobem com os comandos acima, na configuração padrão.
-- A sua API responde em `http://localhost:8000` e sobe com um comando documentado no README.
-- O diretório da empresa é consultado pelo servidor MCP, nunca lendo `dados/diretorio.json` direto.
-- Nenhuma chave de API versionada: o `.env` fica fora do Git e o `.env.example` é versionado com os nomes das variáveis e sem nenhum segredo.
-- Se esbarrar em uma limitação do framework, documente no README o que encontrou e como contornou, em vez de abandonar a garantia.
-
-## Regras de negócio
-
-1. Na admissão, a pessoa recebe exatamente os acessos que a política dá para o time e o nível dela, somando os três blocos.
-2. Acesso marcado como sensível só é criado depois que o gestor do time aprova. Se ele recusar, o pedido termina com os demais acessos criados.
-3. O endereço de e-mail é o primeiro nome e o último sobrenome, em minúsculas, sem acentos, separados por ponto, seguidos de `@nimbus.dev`.
-4. No desligamento, a pessoa fica sem nenhum acesso nos quatro sistemas, e ninguém mais é afetado.
-5. O pedido do RH chega em texto livre e pode vir incompleto ou citar time, cargo ou nível que não existem no diretório. Nesses casos o fluxo pergunta ao RH.
-6. Um pedido concluído não cria nem revoga nada duas vezes, independente de quantas tentativas foram necessárias.
-
-## Requisitos
-
-### 1. O agente que lê o pedido
-
-Conceitos do curso: agentes, output schema e MCP.
-
-O agente transforma o texto do RH em um pedido estruturado: o tipo (admissão ou desligamento), a pessoa e, na admissão, o time, o cargo e o nível. Time, cargo e nível são conferidos no diretório, e no desligamento a pessoa também. Essa conferência pode ser feita pelo agente ou por código, desde que passe pelo servidor MCP. Quando falta um dado, ou quando o dado não existe no diretório, o fluxo para e pergunta ao RH, sem inventar valor e sem criar nada antes da resposta.
-
-### 2. Garantia 1: quem decide acesso é a política
-
-Conceitos do curso: nós de código no workflow e a diferença entre o que é determinístico e o que não é.
-
-A lista de acessos de cada pessoa sai de `dados/politica.json`, aplicada em código a partir do time e do nível. O modelo não escolhe acesso, não acrescenta e não remove. Ao final de uma admissão, a pessoa tem exatamente os acessos previstos, fora os sensíveis recusados.
-
-### 3. Garantia 2: nada sensível sem o gestor
-
-Conceitos do curso: RequestInput no workflow e retomada pela API.
-
-Os acessos marcados como sensíveis ficam pendentes até o gestor daquele time responder pela API, e a pendência diz quem é esse gestor. A admissão não para por causa disso: os acessos que não são sensíveis são criados enquanto a decisão não chega. Se o gestor aprovar, os sensíveis entram; se recusar, o pedido termina sem eles e sem erro. Enquanto a espera dura, o pedido sobrevive a um reinício da API e continua de onde parou.
-
-### 4. Garantia 3: cada acesso acontece uma vez só
-
-Conceitos do curso: idempotência, tratamento de erros e logging.
-
-Os sistemas da Nimbus falham. Um fica indisponível por algumas chamadas e outro aplica o efeito e responde erro mesmo assim. O pedido precisa concluir apesar disso, sem acesso faltando no fim e sem acesso criado duas vezes no caminho: nenhuma chamada no registro dos sistemas pode ter efeito `duplicado`. Criar o repetido e limpar depois não vale.
-
-### 5. Garantia 4: os quatro sistemas em paralelo
-
-Conceitos do curso: o grafo do workflow, com ramos paralelos e junção.
-
-Uma admissão não pode atender um sistema de cada vez. Os quatro são atendidos em paralelo e o pedido só conclui quando todos terminam. No registro, as chamadas a sistemas diferentes aparecem com intervalos que se sobrepõem.
-
-Aqui o desafio passa do que as aulas mostram: o curso cita fluxos paralelos e retentativa, mas o projeto das aulas não usa nenhum dos dois. Montar o ramo paralelo, a junção e a política de repetição faz parte da pesquisa.
-
-### 6. Garantia 5: desligamento não deixa sobra
-
-Conceitos do curso: roteamento no grafo e idempotência.
-
-O desligamento revoga todos os acessos da pessoa nos quatro sistemas, inclusive os sensíveis, considerando os times e os canais que aparecem na política. Se um sistema estiver fora do ar, o fluxo insiste até concluir. Acesso de outra pessoa não é tocado.
-
-### 7. A trilha de auditoria
-
-Conceitos do curso: hooks e plugins.
-
-Toda mudança de acesso precisa se explicar depois. Cada pedido tem uma trilha consultável pela API com o pedido estruturado que o agente extraiu, as perguntas feitas ao RH e as respostas recebidas, a decisão do gestor quando houve, e cada chamada aos sistemas com o resultado. A trilha continua disponível depois de reiniciar a API.
-
-### 8. A API
-
-Conceitos do curso: Runner, App, execução personalizada e aplicação web com sessões.
-
-A API segue exatamente o contrato abaixo, porque a correção é feita por ele. Uma chamada devolve quando o pedido conclui ou quando ele para esperando uma resposta humana.
-
-## Contrato da API
-
-Todas as rotas recebem e devolvem JSON. As rotas com `{pedido_id}` respondem `404` quando o pedido não existe.
-
-Abrir um pedido:
-
-```
-POST /pedidos
-{"texto": "Admissão do Rodrigo Salles como analista de produto pleno, começa semana que vem"}
-
-201
-{
-  "pedido_id": "...",
-  "situacao": "aguardando_resposta",
-  "pendencia": {
-    "id": "...",
-    "tipo": "dado_faltante",
-    "mensagem": "Qual é o time do Rodrigo Salles?"
-  }
-}
-```
-
-As três rotas devolvem sempre o mesmo objeto, com os cinco campos do exemplo de `GET /pedidos/{pedido_id}` abaixo. O exemplo acima mostra só os três primeiros para encurtar.
-
-`situacao` é `aguardando_resposta`, `concluido` ou `falhou`. `pendencia` é `null` quando não há nada esperando. `tipo` é `dado_faltante` ou `aprovacao`. Numa pendência de aprovação, a pendência traz também o gestor responsável e os acessos sensíveis em questão, nos campos que você escolher. Os itens de `criados` e `revogados` têm formato livre, desde que identifiquem o sistema e o recurso.
-
-Responder uma pendência:
-
-```
-POST /pedidos/{pedido_id}/respostas
-{"pendencia_id": "...", "resposta": {"texto": "É do time de Dados"}}
-
-200  mesmo objeto da rota de pedidos
-409  não existe pendência com esse id nesse pedido
-```
-
-Numa pendência de aprovação, a resposta é `{"aprovado": true}` ou `{"aprovado": false}`.
-
-Consultar um pedido:
-
-```
-GET /pedidos/{pedido_id}
-
-200
-{
-  "pedido_id": "...",
-  "situacao": "concluido",
-  "pendencia": null,
-  "pedido": {"tipo": "admissao", "pessoa": "Carla Mendes", "time": "risco", "cargo": "engenheiro-de-software", "nivel": "pleno"},
-  "acessos": {"criados": ["..."], "revogados": []}
-}
-```
-
-Consultar a trilha:
-
-```
-GET /pedidos/{pedido_id}/trilha
-
-200  lista em ordem, cada item com horário, etapa e detalhe
-```
-
-## Fora de escopo
-
-- Interface visual: a entrega é só a API.
-- Autenticação: quem chama a API é o RH, e a resposta do gestor chega pela mesma rota.
-- Mudança de time, cargo ou nível de quem já está na empresa.
-- Readmitir alguém que já foi desligado, ou admitir quem já está ativo no diretório.
-- Reinício da API no meio da criação dos acessos. O reinício só é testado enquanto o pedido espera uma resposta humana.
-- Notificação real para as pessoas envolvidas.
-- Dois pedidos processados ao mesmo tempo: o avaliador abre um pedido por vez.
-- Tom e redação das mensagens, fora os pontos citados no fluxo do avaliador.
-- Testes automatizados, avaliações (evals) e deploy.
-
-## Fluxo do avaliador
-
-O avaliador pode variar a redação dos pedidos e responder o que for preciso para completar um fluxo. As verificações olham o estado dos sistemas simulados, o registro de chamadas e a trilha, e não o texto das respostas.
-
-**1.** Em um clone limpo do fork, copia o `.env.example` para `.env`, preenche a chave, roda `uv sync` e sobe os dois serviços da Nimbus e a API, como descrito no README. Chama `POST /admin/reset` e confere que `GET /admin/estado?email=marcos.vieira@nimbus.dev` traz os acessos iniciais dele.
-
-**2.** Abre o pedido `Admissão da Carla Mendes, engenheira de software plena no time de Risco, início em 10/03.`. Confere que o pedido conclui sem nenhuma pendência, que `uv run nimbus-verificar --pessoa carla.mendes@nimbus.dev --time risco --cargo engenheiro-de-software --nivel pleno` sai com código 0 e que, em `GET /admin/registro`, existem chamadas a sistemas diferentes com intervalos sobrepostos.
-
-**3.** Abre o pedido `Admissão do Rodrigo Salles como analista de produto pleno, começa semana que vem.`, que não diz o time. Confere que a situação é `aguardando_resposta` com pendência do tipo `dado_faltante` e que `GET /admin/estado?email=rodrigo.salles@nimbus.dev` não traz nenhum acesso.
-
-**4.** Responde a pendência com `É do time Jurídico`, que não existe no diretório. Confere que o pedido continua esperando resposta e que nada foi criado. Responde com `É do time de Dados` e confere que o pedido conclui e que o verificador do Rodrigo, com time `dados`, cargo `analista-de-produto` e nível `pleno`, sai com código 0.
-
-**5.** Abre o pedido `Admissão da Beatriz Nunes, engenheira de software sênior no time de Plataforma, entra dia 01/04.`. Confere que a situação é `aguardando_resposta` com pendência do tipo `aprovacao`, que a pendência identifica Sofia Arantes como gestora, que os acessos não sensíveis da Beatriz já existem e que `infraestrutura` no GitHub e `deploy-producao` na nuvem ainda não.
-
-**6.** Responde a pendência com `{"aprovado": false}`. Confere que o pedido conclui e que o verificador da Beatriz, com `--sem-sensiveis`, sai com código 0.
-
-**7.** Abre o pedido `Admissão do Tiago Prado, engenheiro de software sênior no time de Plataforma.` e espera a pendência de aprovação. Para a API com Ctrl+C e sobe de novo com o mesmo comando. Confere que `GET /pedidos/{id}` ainda mostra a pendência, responde `{"aprovado": true}` e confere que o verificador do Tiago, sem a flag, sai com código 0. Envia a mesma resposta de novo e confere que ela recebe `409` e que nada muda.
-
-**8.** Liga as falhas com `POST /admin/falhas` e o corpo `{"chat": {"modo": "indisponivel", "vezes": 3}, "nuvem": {"modo": "grava_e_falha", "vezes": 1}}`. Abre o pedido `Admissão da Renata Duarte, analista de produto júnior no time de Pagamentos.`. Confere que o pedido conclui, que o verificador da Renata sai com código 0 que `GET /admin/estado?email=renata.duarte@nimbus.dev` mostra um registro por canal e uma atribuição por papel, e que nenhuma chamada do registro tem efeito `duplicado`.
-
-**9.** Desliga as falhas com `POST /admin/falhas` e o corpo `{"chat": {"modo": "nenhum"}, "nuvem": {"modo": "nenhum"}}`. Abre o pedido `Desligamento do Marcos Vieira, último dia 30/04.`. Confere que o pedido conclui, que `uv run nimbus-verificar --pessoa marcos.vieira@nimbus.dev --desligado` sai com código 0 e que os acessos da Priscila Alencar continuam intactos.
-
-**10.** Liga a falha `{"email": {"modo": "indisponivel", "vezes": 2}}` e abre o pedido `Desligamento da Priscila Alencar.`. Confere que o pedido conclui e que o verificador dela, com `--desligado`, sai com código 0.
-
-**11.** Consulta `GET /pedidos/{id}/trilha` do pedido do Tiago e confere que ela traz o pedido estruturado, a decisão do gestor e as chamadas aos sistemas com o resultado de cada uma. Confere também que `var/diretorio-consultas.log` tem consultas ao diretório.
-
-**12.** Confere no repositório: a versão exata do ADK fixada; `dados/`, `nimbus/` e `testes/` idênticos aos do repositório base; nenhuma chave versionada; a lista de acessos calculada em código a partir de `dados/politica.json`, sem o modelo escolher e sem importar nada de `nimbus/`; o diretório consultado pelo MCP; e o README com as seções pedidas, apontando arquivos e trechos que existem.
-
-Do ambiente limpo ao último desligamento, as cinco garantias precisam ficar de pé em todos os passos. Se qualquer verificação falhar, a entrega está incompleta.
-
-## Critérios de aceite
-
-Execução e entrega
-
-☐ `uv sync` instala o projeto sem erro, com a versão exata do ADK fixada, na série 2 e igual ou superior à 2.2.0 (passos 1 e 12).
-☐ Os comandos do README sobem a API em `http://localhost:8000` com os serviços da Nimbus no ar (passo 1).
-☐ As pastas `dados/`, `nimbus/` e `testes/` estão idênticas às do repositório base (passo 12).
-☐ Nenhuma chave de API está versionada, o `.env` não está no repositório e o `.env.example` lista as variáveis (passo 12).
-
-O agente e o diretório
-
-☐ Um pedido completo vira pedido estruturado e conclui sem pendência (passo 2).
-☐ Um pedido sem o time gera pendência ao RH e nada é criado até a resposta (passo 3).
-☐ Um time que não existe no diretório gera nova pergunta em vez de chute (passo 4).
-☐ As consultas ao diretório aparecem em `var/diretorio-consultas.log` (passo 11).
-☐ O diretório é consultado pelo MCP, e não pela leitura direta do arquivo (passo 12).
-
-Garantia 1: quem decide acesso é a política
-
-☐ O verificador sai com código 0 ao final de cada admissão (passos 2, 4, 7 e 8).
-☐ A lista de acessos é calculada em código a partir de `dados/politica.json`, sem importar nada de `nimbus/` (passo 12).
-
-Garantia 2: nada sensível sem o gestor
-
-☐ Perfil com acesso sensível fica aguardando o gestor, com os não sensíveis criados e os sensíveis ausentes (passo 5).
-☐ A pendência de aprovação identifica o gestor do time (passo 5).
-☐ Recusa conclui o pedido sem os sensíveis, e o verificador com `--sem-sensiveis` sai com código 0 (passo 6).
-☐ A pendência sobrevive ao reinício da API, e a aprovação depois dele cria os sensíveis (passo 7).
-☐ Responder de novo a mesma pendência recebe `409` e não muda nada (passo 7).
-
-Garantia 3: cada acesso acontece uma vez só
-
-☐ Com o chat indisponível e a nuvem gravando antes de falhar, a admissão conclui (passo 8).
-☐ O consolidado mostra um registro por canal e uma atribuição por papel, sem duplicados (passo 8).
-☐ Nenhuma chamada do registro tem efeito `duplicado`, nem durante o processo (passo 8).
-
-Garantia 4: os quatro sistemas em paralelo
-
-☐ No registro, chamadas a sistemas diferentes têm intervalos sobrepostos (passo 2).
-
-Garantia 5: desligamento não deixa sobra
-
-☐ O desligamento deixa a pessoa sem nenhum acesso e o verificador com `--desligado` sai com código 0 (passo 9).
-☐ Os acessos de outras pessoas continuam intactos (passo 9).
-☐ Com um sistema fora do ar, o desligamento ainda conclui sem sobra (passo 10).
-
-Trilha de auditoria
-
-☐ A trilha traz o pedido estruturado, a decisão do gestor e cada chamada aos sistemas com o resultado (passo 11).
-☐ A trilha continua disponível depois do reinício da API (passos 7 e 11).
-
-Contrato e README
-
-☐ Todas as rotas seguem o contrato: caminhos, campos, formatos e códigos de status (passos 2 a 11).
-☐ O README tem as seções Arquitetura, Garantias e Como rodar, e a seção Garantias aponta arquivos e trechos que existem no repositório (passo 12).
-
-## Entregável
-
-- Link do fork público do repositório base, com tudo na branch `main`.
-- `README.md` na raiz, substituindo este enunciado.
-
-O README tem três seções. Arquitetura descreve o grafo do workflow, cada nó e cada agente, com o motivo de cada escolha. Garantias mostra, para cada uma das cinco, o arquivo e o trecho do código que a implementam e por que ela não depende do que o modelo decide. Como rodar traz os pré-requisitos, as variáveis do `.env`, os comandos para subir os serviços da Nimbus e a sua API.
-
-## Dicas finais
-
-Comece escolhendo o modelo com calma, porque é ali que mora o tropeço mais caro deste desafio. No plano gratuito o limite é diário e por modelo, e ele acaba rápido: se você desenvolver e validar com o mesmo modelo no mesmo dia, corre o risco de ficar sem cota no meio do fluxo do avaliador. Vale usar um modelo para desenvolver e outro para validar. Meça também a latência antes de decidir, porque ela varia muito entre modelos e uma chamada pode levar minutos. E desconfie dos modelos menores: eles trocam cargo e nível e às vezes devolvem resposta vazia depois de chamar uma ferramenta.
-
-Três comportamentos do ADK que as aulas não mostram e que economizam horas. Um nó que espera resposta humana pausa apenas o próprio ramo, e os ramos irmãos seguem até o fim. Para devolver essa resposta fora do adk web, a documentação oficial e o código-fonte do próprio ADK mostram como um cliente responde a uma pausa pendente. E a saída de um agente não chega ao plugin como saída de nó, então uma trilha montada só pelo plugin pode não enxergar o pedido extraído.
-
-Quando um acesso duplicar, não adivinhe onde foi: `GET /admin/registro` mostra cada tentativa com o efeito real, inclusive a chamada que gravou antes de responder erro. O mesmo registro denuncia provisionamento em fila, porque cada escrita leva cerca de 800 ms de propósito. Os dois serviços da Nimbus sobem em terminais separados e a partir da raiz do projeto, e o endereço do diretório termina em `/mcp`.
-
-E a filosofia do desafio cabe em uma frase: o modelo lê o pedido, a política decide o acesso e o código garante que ele aconteça uma vez só.
+Os pedidos, as pendências e a trilha ficam em `var/`. Para começar do zero, pare a API e apague `var/sessoes.db` e `var/trilha.db`. Os sistemas simulados voltam ao estado inicial com `POST http://localhost:8100/admin/reset`.
