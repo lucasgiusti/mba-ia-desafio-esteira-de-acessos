@@ -24,11 +24,13 @@ from app.agente import PedidoExtraido, extrator
 from app.sistemas import FalhaTransitoria, Sistemas, acesso
 
 # Repetição dos nós que escrevem nos sistemas: só para falha transitória, com
-# espera crescente. Cada nó é idempotente, então repetir o nó inteiro é seguro.
+# espera crescente até 5 s. Cada nó é idempotente, então repetir o nó inteiro é
+# seguro; o limite é alto de propósito (cerca de 80 min) para o fluxo insistir
+# até o sistema voltar, em vez de desistir deixando acesso faltando ou sobrando.
 REPETIR_SISTEMAS = RetryConfig(
-    max_attempts=10,
+    max_attempts=1000,
     initial_delay=0.5,
-    max_delay=4.0,
+    max_delay=5.0,
     backoff_factor=2.0,
     jitter=0.2,
     exceptions=[FalhaTransitoria],

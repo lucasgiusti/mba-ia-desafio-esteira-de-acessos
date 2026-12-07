@@ -16,7 +16,8 @@ from google.adk.runners import Runner  # noqa: E402
 from google.adk.sessions import Session  # noqa: E402
 from google.adk.sessions.sqlite_session_service import SqliteSessionService  # noqa: E402
 from google.genai import types  # noqa: E402
-from pydantic import BaseModel, Field  # noqa: E402
+from fastapi import Body  # noqa: E402
+from pydantic import BaseModel, Field, ValidationError  # noqa: E402
 
 from app import trilha  # noqa: E402
 from app.workflow import esteira  # noqa: E402
@@ -119,11 +120,15 @@ async def abrir_pedido(corpo: NovoPedido) -> dict[str, Any]:
 
 
 @app.post("/pedidos/{pedido_id}/respostas", response_model=None)
-async def responder(pedido_id: str, corpo: RespostaPendencia) -> dict[str, Any] | JSONResponse:
+async def responder(pedido_id: str, bruto: Any = Body(...)) -> dict[str, Any] | JSONResponse:
     async with execucao:
         sessao = await _sessao(pedido_id)
         if sessao is None:
             return _erro(404, "pedido não encontrado")
+        try:
+            corpo = RespostaPendencia.model_validate(bruto)
+        except ValidationError:
+            return _erro(422, 'o corpo é {"pendencia_id": "...", "resposta": {...}}')
         pendencia = _pendencia(sessao)
         if pendencia is None or pendencia["id"] != corpo.pendencia_id:
             return _erro(409, "não existe pendência com esse id nesse pedido")

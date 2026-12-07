@@ -4,6 +4,7 @@ import os
 from typing import Literal
 
 from google.adk import Agent
+from google.adk.models import Gemini
 from google.genai import types
 from pydantic import BaseModel, Field
 
@@ -61,7 +62,11 @@ Regras:
 
 extrator = Agent(
     name="extrator_de_pedido",
-    model=os.environ.get("GEMINI_MODEL") or MODELO_PADRAO,
+    # Repete a chamada ao Gemini em erro transitório (429, 5xx) antes de desistir.
+    model=Gemini(
+        model=os.environ.get("GEMINI_MODEL") or MODELO_PADRAO,
+        retry_options=types.HttpRetryOptions(attempts=6, initial_delay=2, max_delay=30),
+    ),
     description="Transforma o texto livre do RH em um pedido estruturado.",
     instruction=INSTRUCAO,
     output_schema=PedidoExtraido,

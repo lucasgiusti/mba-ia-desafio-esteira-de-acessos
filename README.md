@@ -55,7 +55,7 @@ conferir_pedido --desligamento--> levantar_acessos
 
 Há um único agente, `extrator_de_pedido`. Ele recebe o catálogo do diretório no prompt (`{catalogo}`, preenchido do state) e devolve ids do catálogo quando o texto se refere claramente a um item. Quando o texto cita algo fora do catálogo, ele copia o que foi escrito, e quando o dado falta, devolve `null`. A conferência é sempre feita em código, em `conferir_pedido`, com o servidor MCP (`app/diretorio.py`). O arquivo `dados/diretorio.json` nunca é lido pela solução. Cada consulta aparece em `var/diretorio-consultas.log`.
 
-O modelo padrão é `gemini-3.1-flash-lite`, trocável por `GEMINI_MODEL`. Medido nos nove textos do fluxo do avaliador (incluindo as respostas "Jurídico" e "Dados"), acertou todos com cerca de 2 s por chamada. Um pedido completo faz uma chamada ao modelo, mais uma por resposta do RH.
+O modelo padrão é `gemini-3.1-flash-lite`, trocável por `GEMINI_MODEL`. A chamada ao Gemini é repetida em erro transitório (429, 5xx) pelo próprio cliente (`retry_options` em `app/agente.py`), para uma falha de cota momentânea não derrubar o pedido. Medido nos nove textos do fluxo do avaliador (incluindo as respostas "Jurídico" e "Dados"), acertou todos com cerca de 2 s por chamada. Um pedido completo faz uma chamada ao modelo, mais uma por resposta do RH.
 
 ### API, Runner e persistência
 
@@ -71,7 +71,7 @@ A resposta a uma pendência vira um `FunctionResponse` de `adk_request_input` co
 ### Limitações do framework e como foram contornadas
 
 - **A saída do agente não chega ao plugin como saída de nó.** A trilha registra o pedido estruturado a partir da saída de `conferir_pedido` (nó de código), que inclui o que o agente extraiu (`extraido`) e o pedido conferido (`pedido`).
-- **O ADK descarta campos nulos da saída do agente** antes de validar o `output_schema`. Por isso todo campo de `PedidoExtraido` tem `default=None`.
+- **Campos nulos somem da saída do agente** antes da validação do `output_schema`: nos testes, um pedido sem time falhava com "Field required" em `time`. Por isso todo campo de `PedidoExtraido` tem `default=None`.
 - **A contagem de tentativas do `RetryConfig` não é persistida numa retomada** (o ADK avisa isso no log). Como os nós que escrevem são idempotentes, recomeçar a contagem não cria nada duplicado.
 - **Uma repetição recomeça o nó inteiro.** Por isso a lista de revogados vem de `levantar_acessos`, que só consulta, e não do nó que remove. Assim os itens removidos numa tentativa que falhou depois continuam na lista.
 
@@ -104,7 +104,7 @@ Não depende do modelo porque a pausa é um nó de código no grafo. O único ca
   - Chat, `garantir_canais`: consulta os membros do canal e envia `Idempotency-Key` = `pedido:canal:email`. Uma repetição devolve o registro anterior em vez de criar outro.
   - Nuvem, `garantir_papeis_nuvem`: sem chave de idempotência, consulta `GET /nuvem/papeis?email=` antes de cada atribuição. É assim que o 504 do `grava_e_falha` não vira atribuição duplicada.
 - `app/sistemas.py`, `_chamar`: 5xx, tempo esgotado e conexão recusada viram `FalhaTransitoria`. Outra resposta inesperada vira `FalhaPermanente`, que não é repetida.
-- `app/workflow.py`, `REPETIR_SISTEMAS`: `RetryConfig(max_attempts=10, initial_delay=0.5, max_delay=4.0, backoff_factor=2.0, exceptions=[FalhaTransitoria])` em todos os nós que escrevem. O ADK reexecuta o nó com espera crescente, e como o nó é idempotente, reexecutá-lo é seguro.
+- `app/workflow.py`, `REPETIR_SISTEMAS`: `RetryConfig(max_attempts=1000, initial_delay=0.5, max_delay=5.0, backoff_factor=2.0, jitter=0.2, exceptions=[FalhaTransitoria])` em todos os nós que escrevem. O ADK reexecuta o nó com espera crescente, e como o nó é idempotente, reexecutá-lo é seguro. O limite é alto de propósito (cerca de 80 minutos de insistência): o pedido espera o sistema voltar em vez de terminar com acesso faltando ou sobrando.
 - `app/workflow.py`, `provisionar_sensiveis`: chama os sistemas em sequência, não com `asyncio.gather`. Uma tentativa que falha não deixa outra tarefa escrevendo em paralelo com a repetição.
 
 Não depende do modelo porque são decisões do código diante da resposta HTTP. No cenário do passo 8 (chat indisponível 3 vezes, nuvem grava e falha 1 vez), o registro mostra os 503 e o 504 seguidos de nenhum efeito `duplicado`.
@@ -115,7 +115,7 @@ Não depende do modelo porque são decisões do código diante da resposta HTTP.
 - `app/workflow.py`, `juncao_admissao` (`JoinNode`): `concluir_admissao` só roda quando todos os ramos entregaram saída.
 - O mesmo vale no desligamento: `(levantar_acessos, (revogar_email, revogar_github, revogar_chat, revogar_nuvem))` e `juncao_desligamento`.
 
-Não depende do modelo porque é a forma do grafo. No `GET /admin/registro`, a primeira escrita de cada sistema começa no mesmo instante e as quatro se sobrepõem nos cerca de 800 ms de cada uma.
+Não depende do modelo porque é a forma do grafo. No `GET /admin/registro`, as escritas dos quatro sistemas começam com milissegundos de diferença, cada ramo depois da sua consulta inicial, e os intervalos de cerca de 800 ms se sobrepõem.
 
 ### Garantia 5: desligamento não deixa sobra
 
@@ -123,7 +123,7 @@ Não depende do modelo porque é a forma do grafo. No `GET /admin/registro`, a p
 - `app/workflow.py`, `levantar_acessos` e `app/sistemas.py`, `levantar_acessos`: consultam conta de e-mail, cada time, cada canal e todas as atribuições de nuvem do e-mail da pessoa.
 - `app/workflow.py`, `revogar_*` e `app/sistemas.py`, `revogar_conta_email`, `revogar_times_github`, `revogar_canais`, `revogar_atribuicoes`: removem só o que ainda existe para aquele e-mail. Uma repetição depois de uma remoção que respondeu erro não remove nada duas vezes.
 - `app/workflow.py`, `conferir_pedido`: no desligamento, a pessoa precisa existir e estar ativa no diretório (`consultar_colaborador`), e o e-mail usado é o do diretório. Os caminhos de remoção levam esse e-mail, e a nuvem remove por id de atribuição daquele e-mail. Ninguém mais é tocado.
-- `REPETIR_SISTEMAS`: com o e-mail fora do ar, o nó `revogar_email` insiste até concluir.
+- `REPETIR_SISTEMAS`: com um sistema fora do ar, o nó de revogação dele insiste, com espera de até 5 s entre tentativas, até o sistema voltar.
 
 Não depende do modelo porque o modelo só informa o nome. A identidade vem do diretório, e o que remover vem da política e do estado atual dos sistemas.
 
